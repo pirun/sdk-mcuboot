@@ -19,16 +19,23 @@
 // #include <flash_map_pm.h>
 
 // #define DELTA_ENABLE_LOG			1
-#define image_0 slot0_partition
-#define image_1 slot1_partition
 
 /* IMAGE OFFSETS AND SIZES */
+#if defined(CONFIG_PARTITION_MANAGER_ENABLED)
+#define PRIMARY_OFFSET 				FIXED_PARTITION_OFFSET(image_0)
+#define PRIMARY_SIZE 				FIXED_PARTITION_SIZE(image_0)
+#define SECONDARY_OFFSET 			FIXED_PARTITION_OFFSET(image_1)
+#define SECONDARY_SIZE 				FIXED_PARTITION_SIZE(image_1)
+#define MCUBOOT_PAD_SIZE 			FIXED_PARTITION_SIZE(mcuboot_pad)
+#else
+#define image_0 slot0_partition
+#define image_1 slot1_partition
 #define PRIMARY_OFFSET 				DT_REG_ADDR(DT_NODELABEL(image_0))
 #define PRIMARY_SIZE 				DT_REG_SIZE(DT_NODELABEL(image_0))
 #define SECONDARY_OFFSET 			DT_REG_ADDR(DT_NODELABEL(image_1))
 #define SECONDARY_SIZE 				DT_REG_SIZE(DT_NODELABEL(image_1))
 #define MCUBOOT_PAD_SIZE 			CONFIG_PM_PARTITION_SIZE_MCUBOOT_PAD
-
+#endif
 /* PAGE SIZE */
 #define PAGE_SIZE 					0x1000
 
