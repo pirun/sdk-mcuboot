@@ -248,6 +248,7 @@ boot_slots_compatible(struct boot_loader_state *state)
     size_t sector_sz_sec = 0;
     size_t i;
 
+
 #if defined(MCUBOOT_IS_SECOND_STAGE) || defined(MCUBOOT_DELTA_UPGRADE)
     /* Patch needed for NCS. In this case, image 1 primary points to the other
      * B1 slot (ie S0 or S1), and image 0 primary points to the app.
@@ -268,11 +269,10 @@ boot_slots_compatible(struct boot_loader_state *state)
     }
 #endif
 
-/* Due to delta use asymmetric partition layour, so skip this checking */
-#ifndef MCUBOOT_DELTA_UPGRADE
     num_sectors_pri = boot_img_num_sectors(state, BOOT_SLOT_PRIMARY);
     num_sectors_sec = boot_img_num_sectors(state, BOOT_SLOT_SECONDARY);
-
+/* Due to delta use asymmetric partition layour, so skip this checking */
+#ifndef MCUBOOT_DELTA_UPGRADE
     if ((num_sectors_pri != num_sectors_sec) &&
             (num_sectors_pri != (num_sectors_sec + 1))) {
         BOOT_LOG_WRN("Cannot upgrade: not a compatible amount of sectors");
