@@ -80,6 +80,38 @@ find_last_idx(struct boot_loader_state *state, uint32_t swap_size)
     return last_idx;
 }
 
+#ifdef MCUBOOT_DELTA_UPGRADE
+/*
+ * Where is the primary slot header once the move phase is complete?
+ *   START:             source image moved up, new image not started: header at
+ *                      move_up_pages sectors
+ *   TRAVERSE / APPLY:  the new image is being written from offset 0
+ */
+static int
+delta_primary_hdr_off(struct boot_loader_state *state, uint32_t sz, uint32_t *off)
+{
+    const struct flash_area *fap_sec = BOOT_IMG_AREA(state, BOOT_SLOT_SECONDARY);
+    uint32_t patch_hdr[2]; /* flag, patch length */
+
+    if (fap_sec == NULL ||
+        flash_area_read(fap_sec, MCUBOOT_PAD_SIZE, patch_hdr, sizeof patch_hdr) != 0) {
+        return -1;
+    }
+
+    switch (patch_hdr[0]) {
+    case DELTA_OP_START:
+        *off = delta_move_up_pages(patch_hdr[1]) * sz;
+        return 0;
+    case DELTA_OP_TRAVERSE:
+    case DELTA_OP_APPLY:
+        *off = 0;
+        return 0;
+    default:
+        return -1;
+    }
+}
+#endif
+
 int
 boot_read_image_header(struct boot_loader_state *state, int slot,
                        struct image_header *out_hdr, struct boot_status *bs)
@@ -105,6 +137,32 @@ boot_read_image_header(struct boot_loader_state *state, int slot,
 
         last_idx = find_last_idx(state, swap_size);
         sz = boot_img_sector_size(state, BOOT_SLOT_PRIMARY, 0);
+
+#ifdef MCUBOOT_DELTA_UPGRADE
+        /*
+         * Delta: the move phase shifts the source image up by move_up_pages
+         * pages, not by one sector, and the apply phase then rewrites the
+         * primary slot from offset 0. Look for the header where the patch
+         * state says it is. While a page of the new image is being erased and
+         * rewritten there may be no valid header anywhere; resuming does not
+         * need one (the headers are re-read once the swap has completed), so
+         * fall back to an empty header instead of failing the whole boot.
+         */
+        if (bs->op == BOOT_STATUS_OP_MOVE && slot == 0 && bs->idx > last_idx) {
+            uint32_t hdr_off;
+
+            if (delta_primary_hdr_off(state, sz, &hdr_off) == 0 &&
+                flash_area_read(BOOT_IMG_AREA(state, BOOT_SLOT_PRIMARY), hdr_off,
+                                out_hdr, sizeof *out_hdr) == 0 &&
+                out_hdr->ih_magic == IMAGE_MAGIC) {
+                rc = 0;
+                goto done;
+            }
+            memset(out_hdr, 0, sizeof *out_hdr);
+            rc = 0;
+            goto done;
+        }
+#endif
 
         /*
          * Find the correct offset or slot where the image header is expected to
@@ -697,14 +755,13 @@ swap_run(struct boot_loader_state *state, struct boot_status *bs,
 	rc = delta_read_patch_header(source_hash, &patch_size, &opFlag);
 	if (rc < 0) {
 		printf("ret=%d	read patch file error, exit delta update process!!!\n", rc);
-        flash_area_erase(fap_sec, 0, flash_area_get_size(fap_sec));       //just for test
+        /* Nothing has been moved yet, the primary slot is intact. Drop the rejected
+         * update so it is not retried on every boot.
+         */
+        flash_area_erase(fap_sec, 0, flash_area_get_size(fap_sec));
 		return;
 	} else {
-    #ifdef MCUBOOT_WRITE_STATUS_DYNAMIC
-        move_up_pages = 10 + ((patch_size/2)/PAGE_SIZE);
-    #else
-        move_up_pages = (((patch_size/2)/PAGE_SIZE > 0) ? ((patch_size/2)/PAGE_SIZE) : 1) ;
-    #endif
+        move_up_pages = delta_move_up_pages(patch_size);
         printf("##patch_size = %d\t opFlag = %02X\t move_up_pages=%d\t status_address=0X%lX\r\n", patch_size, opFlag, move_up_pages,status_address);
     }
 #endif

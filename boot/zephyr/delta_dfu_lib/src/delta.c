@@ -29,6 +29,16 @@ struct
 
 static void flush_patch_status(struct detools_apply_patch_t *self_p,struct flash_mem *flash);
 
+/** How many pages the source image is moved up before the patch is applied */
+uint8_t delta_move_up_pages(uint32_t patch_len)
+{
+#ifdef MCUBOOT_WRITE_STATUS_DYNAMIC
+	return 10 + ((patch_len/2)/PAGE_SIZE);
+#else
+	return (((patch_len/2)/PAGE_SIZE > 0) ? ((patch_len/2)/PAGE_SIZE) : 1);
+#endif
+}
+
 static int delta_flash_write(off_t offset, const void *data, size_t size)
 {
 	const struct flash_parameters *parameters = flash_get_parameters(flash_device);
@@ -222,11 +232,23 @@ static int traverse_flash_write(void *arg_p,
 }
 
 
+static int apply_backup_tail_status(struct flash_mem *flash);
+
 static int apply_last_buffer(void *arg_p)
 {
 	struct flash_mem *flash = (struct flash_mem *)arg_p;
 	uint32_t opFlag = DELTA_OP_APPLY;
 	int rc;
+
+	/*
+	 * Erasing the last page destroys source data that is needed to decode the
+	 * tail again, and the tail only exists in RAM. Save it first, like every
+	 * full page, so a power loss during the erase/write can be replayed.
+	 */
+	rc = apply_backup_tail_status(flash);
+	if (rc) {
+		return rc;
+	}
 
 	// printk("===== Apply last Flash buffer\r\n");
 	rc = flash_erase(flash_device, flash->to_current, ERASE_PAGE_SIZE);
@@ -742,6 +764,46 @@ off_t get_status_address(void)
 }
 #endif
 
+/** sequence number of the last status record written or read in this boot */
+static uint32_t status_seq;
+
+static uint32_t crc32_calc(uint32_t crc, const void *data, size_t len)
+{
+	const uint8_t *p = data;
+
+	crc = ~crc;
+	while (len--) {
+		crc ^= *p++;
+		for (int i = 0; i < 8; i++) {
+			crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1));
+		}
+	}
+	MCUBOOT_WATCHDOG_FEED();
+	return ~crc;
+}
+
+static uint32_t flash_mem_crc(const struct flash_mem *f)
+{
+	return crc32_calc(0, f, offsetof(struct flash_mem, crc));
+}
+
+static uint32_t bak_flash_crc(const struct bak_flash_mem *b)
+{
+	return crc32_calc(crc32_calc(0, b->buffer, sizeof(b->buffer)), &b->flash,
+			  offsetof(struct flash_mem, crc));
+}
+
+/* A record is only trusted when its CRC (the last thing written) matches. */
+static bool flash_mem_valid(const struct flash_mem *f)
+{
+	return f->crc != 0xFFFFFFFFu && f->crc == flash_mem_crc(f);
+}
+
+static bool bak_flash_valid(const struct bak_flash_mem *b)
+{
+	return b->flash.crc != 0xFFFFFFFFu && b->flash.crc == bak_flash_crc(b);
+}
+
 int apply_backup_write_status(struct flash_mem *flash_mem)
 {
 	struct bak_flash_mem bak_flash;
@@ -752,6 +814,8 @@ int apply_backup_write_status(struct flash_mem *flash_mem)
 	memcpy(bak_flash.buffer, to_flash_buf, ERASE_PAGE_SIZE);
 	memcpy(bak_flash.flash.rest_buf, &to_flash_buf[ERASE_PAGE_SIZE], rest_count);
 	flush_patch_status(&apply_patch,&(bak_flash.flash));
+	bak_flash.flash.seq = ++status_seq;
+	bak_flash.flash.crc = bak_flash_crc(&bak_flash);
 #ifdef MCUBOOT_WRITE_STATUS_DYNAMIC
 	status_address = PRIMARY_OFFSET + ((flash_mem->to_current - PRIMARY_OFFSET)/(PAGE_SIZE*4) + 1) * (PAGE_SIZE*4);
 #endif
@@ -769,9 +833,35 @@ int apply_backup_write_status(struct flash_mem *flash_mem)
 }
 
 
+/** Like apply_backup_write_status() for the last, partial buffer (write_size < ERASE_PAGE_SIZE). */
+static int apply_backup_tail_status(struct flash_mem *flash)
+{
+	struct bak_flash_mem bak_flash;
+
+	if (flash->write_size > ERASE_PAGE_SIZE) {
+		return -DELTA_WRITING_ERROR;
+	}
+
+	memset(&bak_flash, 0xFF, sizeof(bak_flash));
+	flash->save_flag = SAVE_FLAG;
+	bak_flash.flash = *flash;
+	memcpy(bak_flash.buffer, to_flash_buf, flash->write_size);
+	flush_patch_status(&apply_patch, &(bak_flash.flash));
+	bak_flash.flash.seq = ++status_seq;
+	bak_flash.flash.crc = bak_flash_crc(&bak_flash);
+	flash_erase(flash_device, status_address, PAGE_SIZE*3);
+	if (delta_flash_write(status_address, &bak_flash, sizeof(struct bak_flash_mem))) {
+		printk("tail status write err\r");
+		return -DELTA_WRITING_ERROR;
+	}
+	return DELTA_OK;
+}
+
 int apply_write_status(struct flash_mem *flash,off_t addr)
 {
 	flash->save_flag = SAVE_FLAG;
+	flash->seq = ++status_seq;
+	flash->crc = flash_mem_crc(flash);
 	flash_erase(flash_device, addr, PAGE_SIZE);
 	if (delta_flash_write(addr, flash, sizeof(struct flash_mem))) {
 		printk("magic1 write err\r");
@@ -802,12 +892,38 @@ int apply_read_status(struct flash_mem *flash)
 		return -DELTA_WRITING_ERROR;
 	}
 
-	/** last save failed, we should read backup data to restore the apply status */
-	if((flash->patch_current == 0xffffffff)	||
+	/*
+	 * Both records are written front to back and carry a CRC as their last
+	 * member, so a record that was cut by a power loss never validates and is
+	 * ignored. The backup record is written before a page is erased and
+	 * rewritten, the main record after it. A cut backup record means the page
+	 * was not touched yet (the main record is complete), a cut main record means
+	 * the backup record is complete and the page is replayed from it.
+	 */
+	bool bak_ok = bak_flash_valid(&bak_flash);
+	bool main_ok = flash_mem_valid(flash);
+
+	if (!main_ok && !bak_ok) {
+		printk("no valid apply status\r\n");
+		return -DELTA_WRITING_ERROR;
+	}
+
+	/* continue the sequence numbering after the newest valid record */
+	status_seq = 0;
+	if (main_ok) {
+		status_seq = flash->seq;
+	}
+	if (bak_ok && bak_flash.flash.seq > status_seq) {
+		status_seq = bak_flash.flash.seq;
+	}
+
+	/** the backup record is newer (its page or tail was not committed by a main record), replay from it */
+	if(!main_ok ||
+	   (bak_ok && (
 	#ifdef MCUBOOT_WRITE_STATUS_DYNAMIC
 		(flash->save_flag != SAVE_FLAG) ||
 	#endif
-		((bak_flash.flash.from_current!=flash->from_current || bak_flash.flash.backup_addr!=flash->backup_addr) && (bak_flash.flash.to_current == flash->to_current))) {
+		bak_flash.flash.seq > flash->seq))) {
 		// printf("Last save failed, we should read backup data to restore the apply status!!!!!!\r\n");
 
 		*flash = bak_flash.flash;

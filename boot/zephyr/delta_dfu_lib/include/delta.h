@@ -112,6 +112,12 @@ struct flash_mem {
 	off_t erased_addr;		//the erase address of primary slot
 	off_t backup_addr;		//save the old image which will be used after erased
 	size_t write_size;
+	/** Increases with every status record written, so the newer of the two records can be told. */
+	uint32_t seq;
+	/** CRC32 of everything above (plus the buffer for a bak_flash_mem). It has to stay the last member:
+	 *  a record that was cut by a power loss is written front to back, so a missing tail means no valid CRC.
+	 */
+	uint32_t crc;
 };
 
 
@@ -149,6 +155,13 @@ int delta_check_and_apply(struct flash_mem *flash, struct detools_apply_patch_t 
  * representing the patch size.
  */
 int delta_read_patch_header(uint8_t *hash_buf, uint32_t *size, uint8_t *op);
+
+/**
+ * Number of pages the source image is moved up before the patch is applied.
+ *
+ * @param[in] patch_len Patch length from the patch header.
+ */
+uint8_t delta_move_up_pages(uint32_t patch_len);
 
 int apply_write_status(struct flash_mem *flash,off_t addr);
 
