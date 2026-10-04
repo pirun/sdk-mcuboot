@@ -3275,6 +3275,34 @@ uint32_t boot_get_state_secondary_offset(struct boot_loader_state *state,
 
 #endif /* !MCUBOOT_MANIFEST_UPDATES */
 #ifdef CONFIG_BOOT_UPGRADE_APP_DELTA
+#ifdef MCUBOOT_SIGN_PURE
+/*
+ * A pure signature covers the whole image, so there is no image hash to compute here.
+ * The patch generator (patch_with_arg.py) stores the first 32 bytes of the first TLV
+ * value of the source image (its SHA512 TLV), so read the same bytes from the primary slot.
+ */
+fih_int get_source_hash(const struct flash_area *fap,uint8_t *hash_buf)
+{
+    struct image_header hdr;
+    struct image_tlv_info info;
+    struct image_tlv tlv;
+    uint32_t off;
+
+    if (flash_area_read(fap, 0, &hdr, sizeof(hdr)) != 0 || hdr.ih_magic != IMAGE_MAGIC) {
+        return FIH_FAILURE;
+    }
+
+    off = (uint32_t)hdr.ih_hdr_size + hdr.ih_img_size;
+    if (flash_area_read(fap, off, &info, sizeof(info)) != 0 ||
+        (info.it_magic != IMAGE_TLV_INFO_MAGIC && info.it_magic != IMAGE_TLV_PROT_INFO_MAGIC) ||
+        flash_area_read(fap, off + sizeof(info), &tlv, sizeof(tlv)) != 0 || tlv.it_len < 32 ||
+        flash_area_read(fap, off + sizeof(info) + sizeof(tlv), hash_buf, 32) != 0) {
+        return FIH_FAILURE;
+    }
+
+    return FIH_SUCCESS;
+}
+#else
 fih_int get_source_hash(const struct flash_area *fap,uint8_t *hash_buf)
 {
     struct image_header hdr;
@@ -3286,5 +3314,6 @@ fih_int get_source_hash(const struct flash_area *fap,uint8_t *hash_buf)
     FIH_CALL(bootutil_img_validate, fih_rc, NULL,  &hdr, fap, tmpbuf, sizeof(tmpbuf), NULL, 0, hash_buf);
     return fih_rc;
 }
+#endif /* MCUBOOT_SIGN_PURE */
 
 #endif

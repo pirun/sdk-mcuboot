@@ -660,8 +660,26 @@ int delta_read_patch_header(uint8_t *hash_buf, uint32_t *size, uint8_t *op)
 	}
 #endif
 
+	if (header_st.flag != new_patch && header_st.flag != DELTA_OP_START &&
+	    header_st.flag != DELTA_OP_TRAVERSE && header_st.flag != DELTA_OP_APPLY) {
+		/* Not a delta patch (for example a full image in the secondary slot): reject it
+		 * before anything is moved, a garbage length would scramble the primary slot.
+		 */
+		printk("\r\nsecondary slot does not hold a delta patch (flag 0x%08x), exit upgrade!!!\r\n",
+		       header_st.flag);
+		return -DELTA_PATCH_HEADER_ERROR;
+	}
+
+	if (header_st.length == 0 ||
+	    header_st.length > (SECONDARY_SIZE - MCUBOOT_PAD_SIZE - HEADER_SIZE)) {
+		printk("\r\ninvalid patch length %u, exit upgrade!!!\r\n", header_st.length);
+		return -DELTA_PATCH_HEADER_ERROR;
+	}
+
 	if(new_patch == header_st.flag) {
-	#ifndef MCUBOOT_SIGN_PURE
+		/* Never apply a patch to an image it was not made for: that bricks the device.
+		 * With pure signatures hash_buf holds the source id read by get_source_hash().
+		 */
 		if(0 == memcmp(header_st.hash_buf, hash_buf, sizeof(header_st.hash_buf))) {
 			*op = DELTA_OP_TRAVERSE;
 
@@ -679,19 +697,6 @@ int delta_read_patch_header(uint8_t *hash_buf, uint32_t *size, uint8_t *op)
 			printk("\r\nsource file hash didn't match, exit upgrade!!!\r\n");
 			return -DELTA_SOURCE_HASH_ERROR;
 		}
-	#else
-		*op = DELTA_OP_TRAVERSE;
-
-		uint32_t opFlag = DELTA_OP_START;
-		rc = delta_write_patch_op(opFlag);
-		if (rc) {
-			printf("delta header status write failed: rc=%d offset=0x%lx old=0x%08x new=0x%08x\r\n",
-			       rc, (long)(SECONDARY_OFFSET + MCUBOOT_PAD_SIZE),
-			       header_st.flag, opFlag);
-			return -DELTA_PATCH_HEADER_ERROR;
-		}
-		printf("\r\nsource hash is matched, now start delta upgrade!!!\r\n");
-	#endif
 	} else if(header_st.flag == DELTA_OP_START) {
 		*op = DELTA_OP_TRAVERSE;
 	} else if(header_st.flag == DELTA_OP_TRAVERSE) {
