@@ -52,6 +52,9 @@ static int delta_flash_write(off_t offset, const void *data, size_t size)
 	}
 
 	while (size > 0) {
+		/* Large writes (status, backup image) can take long enough to trip the WDT. */
+		MCUBOOT_WATCHDOG_FEED();
+
 		off_t block_offset = offset - (offset % write_size);
 		size_t block_data_offset = offset - block_offset;
 		size_t chunk_size = MIN(size, write_size - block_data_offset);
@@ -160,11 +163,13 @@ static int save_backup_image(void *arg_p)
 	}
 
 	for (i = 1; i <= (total_size/PAGE_SIZE + 1); i++) {
+		MCUBOOT_WATCHDOG_FEED();
 		flash_erase(flash_device, flash->patch_end - i * PAGE_SIZE, PAGE_SIZE);
 	}
 	magic = addr = flash->patch_end - PAGE_SIZE * (i-1);
 
 	for (i = 0; i < image_position_adjust.count; i++) {
+		MCUBOOT_WATCHDOG_FEED();
 		total_size = (DATA_HEADER +image_position_adjust.size[i]);
 		*(uint16_t *)&data[0] = image_position_adjust.size[i];
 		*(uint32_t *)&data[DATA_LEN] = image_position_adjust.addr[i];
@@ -210,6 +215,7 @@ static int traverse_flash_write(void *arg_p,
 	if (!flash) {
 		return -DELTA_CASTING_ERROR;
 	}
+	MCUBOOT_WATCHDOG_FEED();
 #ifdef DELTA_ENABLE_LOG
 	printk("to_flash write size 0x%x\r", size);
 #endif
@@ -332,6 +338,7 @@ static int apply_flash_write(void *arg_p,
 		return -DELTA_WRITING_ERROR;
 	}
 
+	MCUBOOT_WATCHDOG_FEED();
 
 	memcpy(to_flash_buf + flash->write_size, buf_p, size);  //put the TO content to a temp buffer first
 	flash->write_size += size;
@@ -391,6 +398,8 @@ static int traverse_flash_from_read(void *arg_p,
 		return -DELTA_CASTING_ERROR;
 	}
 
+	MCUBOOT_WATCHDOG_FEED();
+
 	if (flash->from_current < flash->erased_addr) {
 	#ifdef DELTA_ENABLE_LOG
 		printk("=== adjust pos %d\r", image_position_adjust.count);
@@ -431,6 +440,8 @@ static int apply_flash_from_read(void *arg_p,
 	if (fatal_err) {
 		return -DELTA_CASTING_ERROR;
 	}
+
+	MCUBOOT_WATCHDOG_FEED();
 
 	if (flash->from_current < flash->erased_addr) {
 		//uint32_t magic[2];
@@ -490,6 +501,8 @@ static int delta_flash_patch_read(void *arg_p,
 	if (size <= 0) {
 		return -DELTA_INVALID_BUF_SIZE;
 	}
+
+	MCUBOOT_WATCHDOG_FEED();
 
 	if (flash_read(flash_device, flash->patch_current, buf_p, size)) {
 		return -DELTA_READING_PATCH_ERROR;
